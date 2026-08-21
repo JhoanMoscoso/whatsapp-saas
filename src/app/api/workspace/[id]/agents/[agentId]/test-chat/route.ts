@@ -127,7 +127,7 @@ export async function POST(
   const bizContext = buildBusinessInfoContext(info);
   const timeZone =
     ((info?.structured as { timezone?: string } | null)?.timezone as string) ??
-    "America/Mexico_City";
+    "America/Bogota";
 
   // KB: search with the latest user message, just like buffer.ts.
   const lastUserMessage =

@@ -56,9 +56,9 @@ function offsetFor(timeZone: string, now: Date): string {
 /**
  * Current date/time context for the system prompt, so the agent can resolve
  * "hoy", "mañana", "esta semana" and build correct ISO times when checking
- * availability / booking. Timezone is per-workspace (defaults to CDMX).
+ * availability / booking. Timezone is per-workspace (defaults to Bogotá).
  */
-export function buildNowContext(timeZone = "America/Mexico_City"): string {
+export function buildNowContext(timeZone = "America/Bogota"): string {
   const now = new Date();
   const human = now.toLocaleString("es-MX", {
     timeZone,

@@ -64,10 +64,10 @@ export function BusinessInfoForm({ workspaceId, initial }: Props) {
     (structured.industria as string) ?? "",
   );
   const [countryCode, setCountryCode] = useState(
-    (structured.default_country_code as string) ?? "52",
+    (structured.default_country_code as string) ?? "57",
   );
   const [timezone, setTimezone] = useState(
-    (structured.timezone as string) ?? "America/Mexico_City",
+    (structured.timezone as string) ?? "America/Bogota",
   );
   const [saving, setSaving] = useState(false);
   const router = useRouter();

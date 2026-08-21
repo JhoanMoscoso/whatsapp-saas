@@ -324,6 +324,17 @@ export async function processNextBatch(): Promise<ProcessBatchResult> {
       ? Math.min(50, Math.max(5, rawWindow))
       : 10;
 
+    // KB retrieval depth: clamp to [3, 10] — below 3 starves the model of
+    // context on a single-topic question, above 10 risks crowding the prompt
+    // once product chunks join FAQ/policy chunks in the same KB. Default 6
+    // splits the difference until a workspace has a reason to tune it.
+    const rawKbTopK = Number(
+      (ycloudCfg?.config as { kb_top_k?: number } | null)?.kb_top_k,
+    );
+    const kbTopK = Number.isFinite(rawKbTopK)
+      ? Math.min(10, Math.max(3, rawKbTopK))
+      : 6;
+
     // ── 6c. Load prior conversation turns (WS1: memory injection) ────────────
     const history = await getConversationHistory(batch.conversation_id, {
       limit: historyWindow,
@@ -341,7 +352,7 @@ export async function processNextBatch(): Promise<ProcessBatchResult> {
           activeAgent ? { mode: activeAgent.type } : {},
         ),
         getBusinessInfo(batch.workspace_id),
-        searchKb(batch.workspace_id, mergedText, 3),
+        searchKb(batch.workspace_id, mergedText, kbTopK),
         listKbSourceLinks(batch.workspace_id),
       ]);
 
@@ -359,7 +370,7 @@ export async function processNextBatch(): Promise<ProcessBatchResult> {
       timezone?: string;
       name?: string;
     } | null;
-    const tz = structured?.timezone ?? "America/Mexico_City";
+    const tz = structured?.timezone ?? "America/Bogota";
     // WS1: surface the rolling conversation summary so the model keeps long-term
     // context beyond the recent-message window.
     const summary =

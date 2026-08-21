@@ -9,8 +9,8 @@ function svc() {
   );
 }
 
-/** Default country code when a workspace hasn't configured one (Mexico). */
-export const DEFAULT_COUNTRY_CODE = "52";
+/** Default country code when a workspace hasn't configured one (Colombia). */
+export const DEFAULT_COUNTRY_CODE = "57";
 
 /**
  * Normalises a phone string to E.164 format.
