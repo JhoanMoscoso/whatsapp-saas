@@ -10,6 +10,7 @@ import {
   ExternalLink,
   Settings,
   Trash2,
+  Users,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -17,6 +18,7 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { CreateWorkspaceSheet } from "./create-workspace-sheet";
+import { MembersSheet } from "./members-sheet";
 import { switchWorkspace } from "@/features/workspace/services/actions";
 import { deleteWorkspaceForClient } from "../services/agency-actions";
 import { cn } from "@/lib/utils";
@@ -40,6 +42,9 @@ export function WorkspacesTable({ workspaces }: Props) {
   const [search, setSearch] = useState("");
   const [sheetOpen, setSheetOpen] = useState(false);
   const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [membersWorkspaceId, setMembersWorkspaceId] = useState<string | null>(
+    null,
+  );
   const [refreshing, startRefresh] = useTransition();
 
   const filtered = workspaces.filter(
@@ -118,7 +123,7 @@ export function WorkspacesTable({ workspaces }: Props) {
             "Workspace",
             "Miembros",
             "Conversaciones",
-            "YCloud",
+            "WhatsApp",
             "Creado",
             "",
           ].map((h) => (
@@ -199,18 +204,18 @@ export function WorkspacesTable({ workspaces }: Props) {
               </p>
             </div>
 
-            {/* YCloud badge */}
+            {/* WhatsApp provider badge */}
             <div className="flex items-center gap-2 md:block">
               <span className="text-xs text-muted-foreground md:hidden">
-                YCloud:
+                WhatsApp:
               </span>
-              {workspace.ycloud_connected ? (
+              {workspace.whatsapp_provider ? (
                 <Badge
                   variant="outline"
                   className="border-success/30 bg-success/10 text-success gap-1 w-fit"
                 >
                   <Wifi className="h-3 w-3" aria-hidden="true" />
-                  Conectado
+                  {workspace.whatsapp_provider === "kapso" ? "Kapso" : "YCloud"}
                 </Badge>
               ) : (
                 <Badge
@@ -257,6 +262,18 @@ export function WorkspacesTable({ workspaces }: Props) {
                 <Settings className="h-3.5 w-3.5" aria-hidden="true" />
                 <span className="sr-only sm:not-sr-only sm:ml-1.5 text-xs">
                   Gestionar
+                </span>
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-8 px-2.5 text-muted-foreground hover:text-foreground"
+                aria-label={`Ver miembros de ${workspace.name}`}
+                onClick={() => setMembersWorkspaceId(workspace.id)}
+              >
+                <Users className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="sr-only sm:not-sr-only sm:ml-1.5 text-xs">
+                  Miembros
                 </span>
               </Button>
 
@@ -309,6 +326,10 @@ export function WorkspacesTable({ workspaces }: Props) {
         open={sheetOpen}
         onClose={() => setSheetOpen(false)}
         onCreated={handleCreated}
+      />
+      <MembersSheet
+        workspaceId={membersWorkspaceId}
+        onClose={() => setMembersWorkspaceId(null)}
       />
     </>
   );

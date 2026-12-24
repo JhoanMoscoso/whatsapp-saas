@@ -17,10 +17,26 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { DEFAULT_HANDOFF_ACK } from "@/features/inbox/types/handoff";
 import { ModelPicker } from "@/features/agents/components/model-picker";
+import {
+  describeKapsoNumber,
+  e164FromDisplay,
+  KapsoNumberSelect,
+  WhatsAppProviderPicker,
+  WHATSAPP_LABEL,
+  type KapsoNumberOption,
+  type WhatsAppProviderId,
+} from "./whatsapp-provider-picker";
+import {
+  crmBlockedBy,
+  crmBlockedMessage,
+  crmControls,
+  crmDisableBody,
+  hubSpotSaveBody,
+} from "@/features/settings/lib/crm-integration";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type Provider = "ycloud" | "openrouter" | "highlevel";
+type Provider = "ycloud" | "kapso" | "openrouter" | "highlevel" | "caldotcom" | "hubspot";
 
 type IntegrationData = {
   provider: Provider;
@@ -101,48 +117,146 @@ function Section({
   );
 }
 
-// ─── YCloud section ───────────────────────────────────────────────────────────
+// Integrations are written by admins only (integrations_write_admins); managers
+// can read and test them.
+const ADMIN_ONLY_NOTE =
+  "Solo un administrador del workspace puede guardar cambios en las integraciones.";
 
-function YCloudSection({
+function AdminOnlyNote({ id }: { id: string }) {
+  return (
+    <p id={id} className="text-xs text-muted-foreground">
+      {ADMIN_ONLY_NOTE}
+    </p>
+  );
+}
+
+// ─── WhatsApp section (provider per workspace: YCloud or Kapso) ───────────────
+
+function WhatsAppSection({
   workspaceId,
-  initial,
+  ycloud,
+  kapso,
+  canEdit,
   onSaved,
+  teamEmailReady,
 }: {
   workspaceId: string;
-  initial: IntegrationData | undefined;
+  ycloud: IntegrationData | undefined;
+  kapso: IntegrationData | undefined;
+  canEdit: boolean;
   onSaved: () => void;
+  /** The server has RESEND_API_KEY and HANDOFF_NOTIFY_FROM. */
+  teamEmailReady: boolean;
 }) {
-  const [apiKey, setApiKey] = useState(
-    initial?.credentials?.ycloud_api_key ?? "",
+  // The provider this workspace talks through today (at most one is enabled).
+  const active: WhatsAppProviderId | null = kapso?.enabled
+    ? "kapso"
+    : ycloud?.enabled
+      ? "ycloud"
+      : null;
+  const [selected, setSelected] = useState<WhatsAppProviderId>(
+    active ?? (kapso && !ycloud ? "kapso" : "ycloud"),
   );
-  const [phone, setPhone] = useState(
-    (initial?.config?.phone_number as string | undefined) ?? "",
+  // Workspace-level settings live in the active row (the server carries them
+  // over when the provider changes).
+  const settings = (active === "kapso" ? kapso : ycloud)?.config ?? {};
+
+  // YCloud credentials
+  const [ycApiKey, setYcApiKey] = useState(
+    ycloud?.credentials?.ycloud_api_key ?? "",
   );
-  const [secret, setSecret] = useState(
-    initial?.credentials?.webhook_signing_secret ?? "",
+  const [ycPhone, setYcPhone] = useState(
+    (ycloud?.config?.phone_number as string | undefined) ?? "",
   );
+  const [ycSecret, setYcSecret] = useState(
+    ycloud?.credentials?.webhook_signing_secret ?? "",
+  );
+  // Kapso credentials — Kapso sends by Meta's phone_number_id (the E.164
+  // number is kept for display and the CRM) and needs the WABA id for
+  // templates.
+  const [kpApiKey, setKpApiKey] = useState(
+    kapso?.credentials?.kapso_api_key ?? "",
+  );
+  const [kpPhone, setKpPhone] = useState(
+    (kapso?.config?.phone_number as string | undefined) ?? "",
+  );
+  const [kpPhoneNumberId, setKpPhoneNumberId] = useState(
+    (kapso?.config?.phone_number_id as string | undefined) ?? "",
+  );
+  const [kpWabaId, setKpWabaId] = useState(
+    (kapso?.config?.waba_id as string | undefined) ?? "",
+  );
+  const [kpSecret, setKpSecret] = useState(
+    kapso?.credentials?.webhook_signing_secret ?? "",
+  );
+
   const [bufferSeconds, setBufferSeconds] = useState<number>(
-    (initial?.config?.buffer_silence_seconds as number | undefined) ?? 30,
+    (settings.buffer_silence_seconds as number | undefined) ?? 30,
   );
   const [messagesInMemory, setMessagesInMemory] = useState<number>(
-    (initial?.config?.message_history_window as number | undefined) ?? 10,
+    (settings.message_history_window as number | undefined) ?? 10,
   );
   // Handoff acknowledgement: defaults to on, so a workspace that never opens
   // this screen still replies to the contact instead of going silent.
   const [handoffAckEnabled, setHandoffAckEnabled] = useState<boolean>(
-    (initial?.config?.handoff_ack_enabled as boolean | undefined) !== false,
+    (settings.handoff_ack_enabled as boolean | undefined) !== false,
   );
   const [handoffAckMessage, setHandoffAckMessage] = useState<string>(
-    (initial?.config?.handoff_ack_message as string | undefined) ?? "",
+    (settings.handoff_ack_message as string | undefined) ?? "",
+  );
+  // Off by default: a handoff does not return to the AI by itself when the
+  // daily budget resets.
+  const [costCutHandoff, setCostCutHandoff] = useState<boolean>(
+    (settings.cost_cut_handoff as boolean | undefined) === true,
+  );
+  // Off by default: emailing the team needs a Resend account (INSTALAR).
+  const [handoffTeamEmail, setHandoffTeamEmail] = useState<boolean>(
+    (settings.handoff_team_email as boolean | undefined) === true,
   );
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [copied, setCopied] = useState(false);
+  // Kapso numbers to choose from, when a test with a typed key found several.
+  const [kapsoChoices, setKapsoChoices] = useState<KapsoNumberOption[]>([]);
 
+  const label = WHATSAPP_LABEL[selected];
+  const webhookPath = `/api/webhooks/${selected}?wsid=${workspaceId}`;
   const webhookUrl =
     typeof window !== "undefined"
-      ? `${window.location.origin}/api/webhooks/ycloud?wsid=${workspaceId}`
-      : `/api/webhooks/ycloud?wsid=${workspaceId}`;
+      ? `${window.location.origin}${webhookPath}`
+      : webhookPath;
+  const switching = active !== null && active !== selected;
+
+  // Same rule as the server (422): without key, secret and sender id the
+  // provider cannot talk. "••••••" means stored, which counts.
+  const missing = (
+    selected === "kapso"
+      ? [
+          [kpApiKey, "la API Key"],
+          [kpSecret, "el Webhook Signing Secret"],
+          [kpPhoneNumberId, "el Phone Number ID"],
+        ]
+      : [
+          [ycApiKey, "la API Key"],
+          [ycSecret, "el Webhook Signing Secret"],
+          [ycPhone, "el número de WhatsApp"],
+        ]
+  )
+    .filter(([value]) => !value.trim())
+    .map(([, what]) => what);
+
+  function pickKapsoNumber(n: KapsoNumberOption, how: "filled" | "picked") {
+    setKpPhoneNumberId(n.phone_number_id ?? "");
+    setKpWabaId(n.waba_id ?? "");
+    const e164 = e164FromDisplay(n.display_phone_number);
+    if (e164) setKpPhone(e164);
+    setKapsoChoices([]);
+    toast.info(
+      how === "filled"
+        ? `Rellené los datos con ${describeKapsoNumber(n)} — revisa y guarda`
+        : `Elegiste ${describeKapsoNumber(n)} — prueba la conexión y guarda`,
+    );
+  }
 
   function handleCopy() {
     navigator.clipboard.writeText(webhookUrl).then(() => {
@@ -154,24 +268,58 @@ function YCloudSection({
   async function handleTest() {
     setTesting(true);
     try {
+      // What is on screen, saved or not: the server falls back to the stored
+      // value for anything masked ("••••••") or left out.
       const res = await fetch(
         `/api/workspace/${workspaceId}/integrations/test`,
         {
           method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            selected === "kapso"
+              ? {
+                  provider: "kapso",
+                  apiKey: kpApiKey,
+                  config: {
+                    phone_number_id: kpPhoneNumberId.trim(),
+                    waba_id: kpWabaId.trim(),
+                  },
+                }
+              : { provider: "ycloud", apiKey: ycApiKey },
+          ),
         },
       );
       const json = (await res.json()) as {
         ok: boolean;
         error?: string;
-        balance?: unknown;
+        warnings?: string[];
+        balance?: { balance?: unknown; currency?: unknown };
+        phoneNumbers?: KapsoNumberOption[];
       };
       if (json.ok) {
-        const bal = json.balance as Record<string, unknown> | undefined;
-        const display = bal
-          ? ` — Saldo: ${bal.balance ?? "?"} ${bal.currency ?? ""}`
-          : "";
-        toast.success(`YCloud conectado${display}`);
+        const detail =
+          selected === "ycloud"
+            ? json.balance
+              ? ` — Saldo: ${json.balance.balance ?? "?"} ${json.balance.currency ?? ""}`
+              : ""
+            : json.phoneNumbers?.[0]
+              ? ` — ${describeKapsoNumber(json.phoneNumbers[0])}`
+              : "";
+        setKapsoChoices([]);
+        toast.success(`${label} conectado${detail}`);
+        for (const warning of json.warnings ?? []) toast.warning(warning);
       } else {
+        // Kapso with a typed key: a failed test lists the project's numbers
+        // (connected production first). One and nothing filled in → fill it;
+        // otherwise let them choose — never assume which client's number it is.
+        const numbers = json.phoneNumbers ?? [];
+        if (selected === "kapso" && numbers.length > 0) {
+          if (numbers.length === 1 && !kpPhoneNumberId.trim()) {
+            pickKapsoNumber(numbers[0], "filled");
+          } else {
+            setKapsoChoices(numbers);
+          }
+        }
         toast.error(json.error ?? "Error al probar la conexión");
       }
     } catch {
@@ -183,28 +331,59 @@ function YCloudSection({
 
   async function handleSave() {
     setSaving(true);
+    const shared = {
+      buffer_silence_seconds: bufferSeconds,
+      message_history_window: messagesInMemory,
+      handoff_ack_enabled: handoffAckEnabled,
+      handoff_ack_message: handoffAckMessage.trim(),
+      cost_cut_handoff: costCutHandoff,
+      handoff_team_email: handoffTeamEmail,
+    };
+    const payload =
+      selected === "kapso"
+        ? {
+            provider: "kapso",
+            credentials: {
+              kapso_api_key: kpApiKey,
+              webhook_signing_secret: kpSecret,
+            },
+            config: {
+              phone_number: kpPhone,
+              phone_number_id: kpPhoneNumberId.trim(),
+              waba_id: kpWabaId.trim(),
+              ...shared,
+            },
+          }
+        : {
+            provider: "ycloud",
+            credentials: {
+              ycloud_api_key: ycApiKey,
+              webhook_signing_secret: ycSecret,
+            },
+            config: { phone_number: ycPhone, ...shared },
+          };
     try {
       const res = await fetch(`/api/workspace/${workspaceId}/integrations`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          provider: "ycloud",
-          credentials: {
-            ycloud_api_key: apiKey,
-            webhook_signing_secret: secret,
-          },
-          config: {
-            phone_number: phone,
-            buffer_silence_seconds: bufferSeconds,
-            message_history_window: messagesInMemory,
-            handoff_ack_enabled: handoffAckEnabled,
-            handoff_ack_message: handoffAckMessage.trim(),
-          },
-        }),
+        body: JSON.stringify(payload),
       });
-      const json = (await res.json()) as { ok?: boolean; error?: string };
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        switchedFrom?: string;
+        /** YCloud's number as it was saved (E.164 when certain). */
+        phoneNumber?: string;
+        warning?: string;
+      };
       if (json.ok) {
-        toast.success("Configuración de YCloud guardada");
+        toast.success(
+          json.switchedFrom
+            ? `Listo: este workspace ahora usa ${label}`
+            : `Configuración de ${label} guardada`,
+        );
+        if (json.phoneNumber) setYcPhone(json.phoneNumber);
+        if (json.warning) toast.warning(json.warning);
         onSaved();
       } else {
         toast.error(json.error ?? "Error al guardar");
@@ -218,45 +397,142 @@ function YCloudSection({
 
   return (
     <Section
-      title="YCloud (WhatsApp)"
-      description="Conecta tu número de WhatsApp Business a través de YCloud."
+      title="WhatsApp"
+      description="Conecta tu número de WhatsApp Business con YCloud o con Kapso (Kapso funciona en Estados Unidos)."
       defaultOpen
     >
       <div className="grid gap-4">
         <div className="space-y-2">
-          <Label htmlFor="ycloud-api-key">API Key</Label>
-          <Input
-            id="ycloud-api-key"
-            type="password"
-            placeholder="yk_..."
-            value={apiKey}
-            onChange={(e) => setApiKey(e.target.value)}
-            autoComplete="off"
+          <Label id="whatsapp-provider-label">Proveedor</Label>
+          <WhatsAppProviderPicker
+            value={selected}
+            onChange={setSelected}
+            active={active}
+            labelledBy="whatsapp-provider-label"
           />
+          {switching && (
+            <p className="text-xs text-amber-500">
+              Al guardar, este workspace deja de usar {WHATSAPP_LABEL[active]} y
+              pasa a {label}. La configuración de {WHATSAPP_LABEL[active]} queda
+              guardada por si vuelves, y sus webhooks dejan de aceptarse: los
+              mensajes que ya envió dejan de actualizar su estado (entregado,
+              leído), y una respuesta que la IA esté preparando en ese momento
+              sale por {label}. Prueba la conexión antes de guardar.
+            </p>
+          )}
         </div>
 
-        <div className="space-y-2">
-          <Label htmlFor="ycloud-phone">Número de WhatsApp (E.164)</Label>
-          <Input
-            id="ycloud-phone"
-            type="tel"
-            placeholder="+521234567890"
-            value={phone}
-            onChange={(e) => setPhone(e.target.value)}
-          />
-        </div>
-
-        <div className="space-y-2">
-          <Label htmlFor="ycloud-secret">Webhook Signing Secret</Label>
-          <Input
-            id="ycloud-secret"
-            type="password"
-            placeholder="whsec_..."
-            value={secret}
-            onChange={(e) => setSecret(e.target.value)}
-            autoComplete="off"
-          />
-        </div>
+        {selected === "ycloud" ? (
+          <>
+            <div className="space-y-2">
+              <Label htmlFor="ycloud-api-key">API Key</Label>
+              <Input
+                id="ycloud-api-key"
+                type="password"
+                placeholder="yk_..."
+                value={ycApiKey}
+                onChange={(e) => setYcApiKey(e.target.value)}
+                autoComplete="off"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="ycloud-phone">Número de WhatsApp (E.164)</Label>
+              <Input
+                id="ycloud-phone"
+                type="tel"
+                placeholder="+521234567890"
+                value={ycPhone}
+                onChange={(e) => setYcPhone(e.target.value)}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="ycloud-secret">Webhook Signing Secret</Label>
+              <Input
+                id="ycloud-secret"
+                type="password"
+                placeholder="whsec_..."
+                value={ycSecret}
+                onChange={(e) => setYcSecret(e.target.value)}
+                autoComplete="off"
+              />
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="space-y-2">
+              <Label htmlFor="kapso-api-key">API Key</Label>
+              <Input
+                id="kapso-api-key"
+                type="password"
+                placeholder="kapso_..."
+                value={kpApiKey}
+                onChange={(e) => {
+                  setKpApiKey(e.target.value);
+                  setKapsoChoices([]);
+                }}
+                autoComplete="off"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="kapso-phone">Número de WhatsApp (E.164)</Label>
+              <Input
+                id="kapso-phone"
+                type="tel"
+                placeholder="+15551234567"
+                value={kpPhone}
+                onChange={(e) => setKpPhone(e.target.value)}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="kapso-phone-number-id">Phone Number ID (Meta)</Label>
+              <Input
+                id="kapso-phone-number-id"
+                inputMode="numeric"
+                placeholder="123456789012345"
+                value={kpPhoneNumberId}
+                onChange={(e) => setKpPhoneNumberId(e.target.value)}
+              />
+              <p className="text-xs text-muted-foreground">
+                El ID numérico del número en Meta, no el número en sí. Sin esto
+                no se puede enviar ningún mensaje. Lo encuentras en el dashboard
+                de Kapso, o escribe la API Key y prueba la conexión para elegirlo.
+              </p>
+            </div>
+            {kapsoChoices.length > 0 && (
+              <KapsoNumberSelect
+                id="kapso-number-choice"
+                numbers={kapsoChoices}
+                value={kpPhoneNumberId}
+                onPick={(n) => pickKapsoNumber(n, "picked")}
+              />
+            )}
+            <div className="space-y-2">
+              <Label htmlFor="kapso-waba-id">WABA ID</Label>
+              <Input
+                id="kapso-waba-id"
+                inputMode="numeric"
+                placeholder="123456789012345"
+                value={kpWabaId}
+                onChange={(e) => setKpWabaId(e.target.value)}
+              />
+              <p className="text-xs text-muted-foreground">
+                ID de la cuenta de WhatsApp Business. Necesario para las
+                plantillas.
+              </p>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="kapso-secret">Webhook Signing Secret</Label>
+              <Input
+                id="kapso-secret"
+                type="password"
+                placeholder="whsec_..."
+                value={kpSecret}
+                onChange={(e) => setKpSecret(e.target.value)}
+                autoComplete="off"
+              />
+            </div>
+          </>
+        )}
 
         <div className="space-y-2">
           <Label>Webhook URL</Label>
@@ -282,16 +558,16 @@ function YCloudSection({
             </Button>
           </div>
           <p className="text-xs text-muted-foreground">
-            Pega esta URL en la configuración de webhooks de YCloud.
+            Pega esta URL en la configuración de webhooks de {label}.
           </p>
         </div>
 
         <div className="space-y-2">
-          <Label htmlFor="ycloud-buffer">
+          <Label htmlFor="whatsapp-buffer">
             Tiempo de espera del buffer (segundos)
           </Label>
           <Input
-            id="ycloud-buffer"
+            id="whatsapp-buffer"
             type="number"
             min={3}
             max={120}
@@ -310,9 +586,9 @@ function YCloudSection({
         </div>
 
         <div className="space-y-2">
-          <Label htmlFor="ycloud-memory">Mensajes en memoria de la IA</Label>
+          <Label htmlFor="whatsapp-memory">Mensajes en memoria de la IA</Label>
           <Input
-            id="ycloud-memory"
+            id="whatsapp-memory"
             type="number"
             min={5}
             max={50}
@@ -332,17 +608,17 @@ function YCloudSection({
 
         <div className="space-y-2 border-t border-border/60 pt-4">
           <div className="flex items-center justify-between gap-4">
-            <Label htmlFor="ycloud-handoff-ack">
+            <Label htmlFor="whatsapp-handoff-ack">
               Avisar al contacto cuando pasa a un humano
             </Label>
             <Switch
-              id="ycloud-handoff-ack"
+              id="whatsapp-handoff-ack"
               checked={handoffAckEnabled}
               onCheckedChange={setHandoffAckEnabled}
             />
           </div>
           <Textarea
-            id="ycloud-handoff-ack-message"
+            id="whatsapp-handoff-ack-message"
             rows={2}
             maxLength={500}
             disabled={!handoffAckEnabled}
@@ -356,6 +632,52 @@ function YCloudSection({
             que el contacto no se quede sin respuesta. Si lo dejas vacío se usa:
             “{DEFAULT_HANDOFF_ACK}”
           </p>
+        </div>
+
+        <div className="space-y-2 border-t border-border/60 pt-4">
+          <div className="flex items-center justify-between gap-4">
+            <Label htmlFor="whatsapp-cost-cut-handoff">
+              Pasar a una persona si se acaba el presupuesto diario de IA
+            </Label>
+            <Switch
+              id="whatsapp-cost-cut-handoff"
+              checked={costCutHandoff}
+              onCheckedChange={setCostCutHandoff}
+            />
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Cuando el workspace llega a su tope diario de IA, el agente deja de
+            responder hasta el día siguiente. Con esto activado, cada
+            conversación que escriba en ese lapso queda en espera de un asesor
+            (y recibe el aviso de arriba). Esas conversaciones no regresan solas
+            a la IA: devuélvelas desde el inbox.
+          </p>
+        </div>
+
+        <div className="space-y-2 border-t border-border/60 pt-4">
+          <div className="flex items-center justify-between gap-4">
+            <Label htmlFor="whatsapp-handoff-team-email">
+              Avisar al equipo por correo cuando una conversación pase a una persona
+            </Label>
+            <Switch
+              id="whatsapp-handoff-team-email"
+              checked={handoffTeamEmail}
+              onCheckedChange={setHandoffTeamEmail}
+            />
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Cada admin, manager y agente activo recibe su propio correo, con un
+            tope por hora por workspace. Requiere configurar Resend en la
+            instalación (RESEND_API_KEY y HANDOFF_NOTIFY_FROM); sin eso no se
+            manda nada.
+          </p>
+          {handoffTeamEmail && !teamEmailReady && (
+            <p className="text-xs text-warning" role="status">
+              Está activado, pero esta instalación no tiene RESEND_API_KEY y
+              HANDOFF_NOTIFY_FROM configuradas: no se mandará ningún correo hasta
+              que las agregues en Vercel.
+            </p>
+          )}
         </div>
 
         <div className="flex items-center gap-2 pt-2">
@@ -377,15 +699,31 @@ function YCloudSection({
             type="button"
             size="sm"
             onClick={handleSave}
-            disabled={saving}
+            disabled={!canEdit || saving || missing.length > 0}
             aria-busy={saving}
+            aria-describedby={
+              !canEdit
+                ? "whatsapp-admin-only"
+                : missing.length > 0
+                  ? "whatsapp-missing"
+                  : undefined
+            }
           >
             {saving && (
               <Loader2 className="h-4 w-4 mr-2 animate-spin" aria-hidden />
             )}
-            Guardar
+            {switching ? `Guardar y cambiar a ${label}` : "Guardar"}
           </Button>
         </div>
+        {!canEdit ? (
+          <AdminOnlyNote id="whatsapp-admin-only" />
+        ) : (
+          missing.length > 0 && (
+            <p id="whatsapp-missing" className="text-xs text-muted-foreground">
+              Para guardar {label} falta {missing.join(", ")}.
+            </p>
+          )
+        )}
       </div>
     </Section>
   );
@@ -396,10 +734,12 @@ function YCloudSection({
 function OpenRouterSection({
   workspaceId,
   initial,
+  canEdit,
   onSaved,
 }: {
   workspaceId: string;
   initial: IntegrationData | undefined;
+  canEdit: boolean;
   onSaved: () => void;
 }) {
   const [apiKey, setApiKey] = useState(
@@ -498,19 +838,21 @@ function OpenRouterSection({
           </p>
         </div>
 
-        <div className="pt-2">
+        <div className="space-y-2 pt-2">
           <Button
             type="button"
             size="sm"
             onClick={handleSave}
-            disabled={saving}
+            disabled={!canEdit || saving}
             aria-busy={saving}
+            aria-describedby={!canEdit ? "openrouter-admin-only" : undefined}
           >
             {saving && (
               <Loader2 className="h-4 w-4 mr-2 animate-spin" aria-hidden />
             )}
             Guardar
           </Button>
+          {!canEdit && <AdminOnlyNote id="openrouter-admin-only" />}
         </div>
       </div>
     </Section>
@@ -522,10 +864,15 @@ function OpenRouterSection({
 function HighLevelSection({
   workspaceId,
   initial,
+  canEdit,
+  blockedBy,
   onSaved,
 }: {
   workspaceId: string;
   initial: IntegrationData | undefined;
+  canEdit: boolean;
+  /** CRM que ya está activo; un solo CRM por workspace. */
+  blockedBy: string | null;
   onSaved: () => void;
 }) {
   const [pit, setPit] = useState(initial?.credentials?.highlevel_pit ?? "");
@@ -656,12 +1003,52 @@ function HighLevelSection({
     }
   }
 
+  const controls = crmControls({ blockedBy, enabled: Boolean(initial?.enabled), saving, testing });
+
+  async function handleDisable() {
+    // Mientras HubSpot no tenga agenda propia,
+    // desactivar HighLevel también apaga el agendamiento de citas — no es un efecto obvio del
+    // botón "Desactivar CRM", así que se avisa antes de ejecutarlo.
+    if (
+      !window.confirm(
+        "Desactivar HighLevel también apaga el agendamiento de citas por HighLevel. HubSpot no agenda citas: para agendar con HubSpot como CRM, conecta Cal.com. ¿Desactivar igual?",
+      )
+    ) {
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await fetch(`/api/workspace/${workspaceId}/integrations`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(crmDisableBody("highlevel")),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string };
+      if (json.ok) {
+        toast.success("HighLevel desactivado");
+        onSaved();
+      } else {
+        toast.error(json.error ?? "No se pudo desactivar");
+      }
+    } catch {
+      toast.error("Error de red al desactivar");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return (
     <Section
       title="HighLevel"
       description="Conecta tu CRM con un Private Integration Token (PIT). Requerido para sincronizar contactos y agendar en el calendario."
     >
       <div className="grid gap-4">
+        {blockedBy && (
+          <p className="text-sm text-destructive" role="status">
+            {crmBlockedMessage(blockedBy, "highlevel")}
+          </p>
+        )}
+
         <div className="space-y-2">
           <Label htmlFor="hl-pit">Private Integration Token (PIT)</Label>
           <Input
@@ -793,7 +1180,7 @@ function HighLevelSection({
             variant="outline"
             size="sm"
             onClick={handleTest}
-            disabled={testing}
+            disabled={!canEdit || !controls.canTest}
             aria-busy={testing}
           >
             {testing && (
@@ -805,15 +1192,477 @@ function HighLevelSection({
             type="button"
             size="sm"
             onClick={handleSave}
-            disabled={saving}
+            disabled={!canEdit || !controls.canSave}
             aria-busy={saving}
+            aria-describedby={!canEdit ? "highlevel-admin-only" : undefined}
           >
             {saving && (
               <Loader2 className="h-4 w-4 mr-2 animate-spin" aria-hidden />
             )}
             Guardar
           </Button>
+          {controls.showDisable && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => void handleDisable()}
+              disabled={!canEdit || saving}
+            >
+              Desactivar
+            </Button>
+          )}
         </div>
+        {!canEdit && <AdminOnlyNote id="highlevel-admin-only" />}
+      </div>
+    </Section>
+  );
+}
+
+// ─── HubSpot section ──────────────────────────────────────────────────────────
+
+function HubSpotSection({
+  workspaceId,
+  initial,
+  blockedBy,
+  canEdit,
+  onSaved,
+}: {
+  workspaceId: string;
+  initial: IntegrationData | undefined;
+  /** CRM que ya está activo; un solo CRM por workspace. */
+  blockedBy: string | null;
+  /** Admin: guardar, probar (escribe propiedades en HubSpot) y desactivar. */
+  canEdit: boolean;
+  onSaved: () => void;
+}) {
+  // El GET devuelve la credencial enmascarada ("••••••"). Solo se envía si el usuario la edita.
+  const [token, setToken] = useState(initial?.credentials?.hubspot_token ?? "");
+  const [tokenDirty, setTokenDirty] = useState(false);
+  const [pipelineId, setPipelineId] = useState(
+    (initial?.config?.pipeline_id as string | undefined) ?? "",
+  );
+  const [stageId, setStageId] = useState(
+    (initial?.config?.deal_stage_id as string | undefined) ?? "",
+  );
+  const isConnected = Boolean(initial?.enabled && initial?.credentials?.hubspot_token);
+  const propertiesReady = initial?.config?.properties_ready === true;
+  const [pipelines, setPipelines] = useState<HLPipelineOption[]>([]);
+  const [loadingPipelines, setLoadingPipelines] = useState(isConnected && propertiesReady);
+  const [pipelinesError, setPipelinesError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const controls = crmControls({ blockedBy, enabled: Boolean(initial?.enabled), saving, testing, tokenDirty });
+
+  const loadPipelines = useCallback(async () => {
+    setLoadingPipelines(true);
+    setPipelinesError(null);
+    try {
+      const res = await fetch(
+        `/api/workspace/${workspaceId}/integrations/hubspot/pipelines`,
+      );
+      const json = (await res.json()) as {
+        ok: boolean;
+        error?: string;
+        pipelines?: HLPipelineOption[];
+      };
+      if (json.ok && json.pipelines) {
+        setPipelines(json.pipelines);
+      } else {
+        setPipelinesError(json.error ?? "No se pudieron cargar los pipelines");
+      }
+    } catch {
+      setPipelinesError("Error de red al cargar los pipelines");
+    } finally {
+      setLoadingPipelines(false);
+    }
+  }, [workspaceId]);
+
+  useEffect(() => {
+    if (!isConnected || !propertiesReady) return;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- intentional: loadPipelines resets loading/error before each (re)fetch
+    loadPipelines();
+  }, [isConnected, propertiesReady, loadPipelines]);
+
+  const selectedPipeline = pipelines.find((p) => p.id === pipelineId);
+  const stages = selectedPipeline?.stages ?? [];
+
+  function handlePipelineChange(nextPipelineId: string) {
+    setPipelineId(nextPipelineId);
+    const next = pipelines.find((p) => p.id === nextPipelineId);
+    if (!next?.stages.some((s) => s.id === stageId)) {
+      setStageId(next?.stages[0]?.id ?? "");
+    }
+  }
+
+  async function put(body: unknown, okMessage: string) {
+    setSaving(true);
+    try {
+      const res = await fetch(`/api/workspace/${workspaceId}/integrations`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string };
+      if (json.ok) {
+        toast.success(okMessage);
+        setTokenDirty(false);
+        onSaved();
+      } else {
+        toast.error(json.error ?? "No se pudo guardar");
+      }
+    } catch {
+      toast.error("Error de red al guardar");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleTest() {
+    setTesting(true);
+    try {
+      const res = await fetch(
+        `/api/workspace/${workspaceId}/integrations/hubspot/test`,
+        { method: "POST" },
+      );
+      const json = (await res.json()) as {
+        ok: boolean;
+        error?: string;
+        portalChanged?: boolean;
+        requeued?: number;
+      };
+      if (json.ok) {
+        toast.success(
+          json.portalChanged
+            ? "HubSpot conectado a otra cuenta. Los contactos se volverán a enlazar solos. Elige de nuevo el pipeline y la etapa de negocios: los anteriores eran de la otra cuenta."
+            : json.requeued
+              ? `HubSpot conectado. ${json.requeued} resumen(es) de conversaciones que esperaban vuelven a enviarse.`
+              : "HubSpot conectado. Las propiedades del agente quedaron listas.",
+        );
+        // The server dropped the old account's pipeline and stage: so does the form.
+        if (json.portalChanged) {
+          setPipelineId("");
+          setStageId("");
+        }
+        onSaved();
+        void loadPipelines();
+      } else {
+        toast.error(json.error ?? "Error al probar la conexión");
+      }
+    } catch {
+      toast.error("Error de red al probar la conexión");
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  return (
+    <Section
+      title="HubSpot (beta)"
+      description="Conecta tu CRM con el token de una app privada. Sincroniza contactos, etiquetas, negocios y el resumen de cada conversación. Pruébalo primero con un portal de HubSpot de prueba."
+    >
+      <div className="grid gap-4">
+        {blockedBy && (
+          <p className="text-sm text-destructive" role="status">
+            {crmBlockedMessage(blockedBy, "hubspot")}
+          </p>
+        )}
+
+        <div className="space-y-2">
+          <Label htmlFor="hs-token">Token de la app privada</Label>
+          <Input
+            id="hs-token"
+            type="password"
+            placeholder="pat-..."
+            value={token}
+            onChange={(e) => {
+              setToken(e.target.value);
+              setTokenDirty(true);
+            }}
+            autoComplete="off"
+            disabled={!canEdit}
+          />
+          <p className="text-xs text-muted-foreground">
+            HubSpot → Configuración → Integraciones → Apps privadas: crea una
+            app con permisos de contactos, negocios, propiedades de contactos
+            y comunicaciones, y copia su token.
+          </p>
+          {isConnected && !propertiesReady && (
+            <p className="text-xs text-warning">
+              Falta probar la conexión: ahí se validan la cuenta y las
+              propiedades que usa el agente.
+            </p>
+          )}
+        </div>
+
+        <Separator />
+
+        <div className="space-y-3">
+          <div>
+            <Label>Pipeline de negocios (modo setter)</Label>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              Cuando un lead califica con la acción “Crear negocio en
+              HubSpot”, se crea en este pipeline y etapa.
+            </p>
+          </div>
+
+          {loadingPipelines ? (
+            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+              Cargando pipelines…
+            </div>
+          ) : pipelinesError ? (
+            <div className="space-y-2">
+              <p className="text-sm text-destructive">{pipelinesError}</p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void loadPipelines()}
+              >
+                Reintentar
+              </Button>
+            </div>
+          ) : pipelines.length === 0 ? (
+            <p className="text-sm text-muted-foreground">
+              Guarda tu token y prueba la conexión; los pipelines aparecen
+              acá.
+            </p>
+          ) : (
+            <div className="grid gap-4">
+              <div className="space-y-2">
+                <Label htmlFor="hs-pipeline">Pipeline</Label>
+                <select
+                  id="hs-pipeline"
+                  value={pipelineId}
+                  onChange={(e) => handlePipelineChange(e.target.value)}
+                  className={SELECT_CLASS}
+                >
+                  <option value="">— Selecciona un pipeline —</option>
+                  {pipelines.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="hs-stage">Etapa</Label>
+                <select
+                  id="hs-stage"
+                  value={stageId}
+                  onChange={(e) => setStageId(e.target.value)}
+                  disabled={!selectedPipeline}
+                  className={SELECT_CLASS}
+                >
+                  <option value="">— Selecciona una etapa —</option>
+                  {stages.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 pt-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={handleTest}
+            disabled={!canEdit || !controls.canTest}
+            aria-busy={testing}
+          >
+            {testing && (
+              <Loader2 className="h-4 w-4 mr-2 animate-spin" aria-hidden />
+            )}
+            Probar conexión
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() =>
+              void put(
+                hubSpotSaveBody({ token, tokenDirty, pipelineId, stageId }),
+                "Configuración de HubSpot guardada.",
+              )
+            }
+            disabled={!canEdit || !controls.canSave}
+            aria-busy={saving}
+            aria-describedby={!canEdit ? "hubspot-admin-only" : undefined}
+          >
+            {saving && (
+              <Loader2 className="h-4 w-4 mr-2 animate-spin" aria-hidden />
+            )}
+            Guardar
+          </Button>
+          {controls.showDisable && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => void put(crmDisableBody("hubspot"), "HubSpot desactivado")}
+              disabled={!canEdit || saving}
+            >
+              Desactivar
+            </Button>
+          )}
+          {controls.testHint && (
+            <p className="text-xs text-muted-foreground">{controls.testHint}</p>
+          )}
+        </div>
+        {!canEdit && <AdminOnlyNote id="hubspot-admin-only" />}
+      </div>
+    </Section>
+  );
+}
+
+// ─── Cal.com section ──────────────────────────────────────────────────────────
+
+function CalDotComSection({
+  workspaceId,
+  initial,
+  canEdit,
+  onSaved,
+}: {
+  workspaceId: string;
+  initial: IntegrationData | undefined;
+  canEdit: boolean;
+  onSaved: () => void;
+}) {
+  // The GET masks the stored key ("••••••"); the PUT keeps the stored one when
+  // it comes back masked.
+  const [apiKey, setApiKey] = useState(
+    initial?.credentials?.calcom_api_key ?? "",
+  );
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const connected = Boolean(initial?.enabled && initial?.credentials?.calcom_api_key);
+
+  async function save(enabled: boolean) {
+    setSaving(true);
+    try {
+      const res = await fetch(`/api/workspace/${workspaceId}/integrations`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "caldotcom",
+          enabled,
+          credentials: { calcom_api_key: apiKey },
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string };
+      if (json.ok) {
+        toast.success(enabled ? "Configuración de Cal.com guardada" : "Cal.com desactivado");
+        onSaved();
+      } else {
+        toast.error(json.error ?? "Error al guardar");
+      }
+    } catch {
+      toast.error("Error de red al guardar");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleTest() {
+    setTesting(true);
+    try {
+      const res = await fetch(
+        `/api/workspace/${workspaceId}/integrations/calcom/test`,
+        { method: "POST" },
+      );
+      const json = (await res.json()) as {
+        ok: boolean;
+        error?: string;
+        eventTypeCount?: number;
+      };
+      if (json.ok) {
+        toast.success(
+          `Cal.com conectado — ${json.eventTypeCount ?? 0} tipos de evento`,
+        );
+      } else {
+        toast.error(json.error ?? "Error al probar la conexión");
+      }
+    } catch {
+      toast.error("Error de red al probar la conexión");
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  return (
+    <Section
+      title="Cal.com (beta)"
+      description="Conecta tu cuenta de Cal.com con una API key para que el agente consulte horarios y agende, cancele o mueva citas. Las herramientas se activan en Configuración → Herramientas."
+    >
+      <div className="grid gap-4">
+        <div className="space-y-2">
+          <Label htmlFor="calcom-api-key">API Key</Label>
+          <Input
+            id="calcom-api-key"
+            type="password"
+            placeholder="cal_..."
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            autoComplete="off"
+            disabled={!canEdit}
+          />
+          <p className="text-xs text-muted-foreground">
+            Cal.com → Settings → Security → API Keys.
+          </p>
+        </div>
+
+        <p className="text-xs text-muted-foreground">
+          Las citas se ofrecen y se agendan en la zona horaria del negocio
+          (Configuración → Negocio), la misma que usa el agente para hablar de
+          fechas.
+        </p>
+
+        <div className="flex items-center gap-2 pt-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={handleTest}
+            disabled={testing || !connected}
+            aria-busy={testing}
+          >
+            {testing && (
+              <Loader2 className="h-4 w-4 mr-2 animate-spin" aria-hidden />
+            )}
+            Probar conexión
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => save(true)}
+            disabled={!canEdit || saving || !apiKey}
+            aria-busy={saving}
+            aria-describedby={!canEdit ? "calcom-admin-only" : undefined}
+          >
+            {saving && (
+              <Loader2 className="h-4 w-4 mr-2 animate-spin" aria-hidden />
+            )}
+            Guardar
+          </Button>
+          {connected && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => save(false)}
+              disabled={!canEdit || saving}
+            >
+              Desactivar
+            </Button>
+          )}
+        </div>
+        {!canEdit && <AdminOnlyNote id="calcom-admin-only" />}
       </div>
     </Section>
   );
@@ -823,13 +1672,25 @@ function HighLevelSection({
 
 interface Props {
   workspaceId: string;
+  /** The viewer's role in this workspace. */
+  role: string;
   initialIntegrations: unknown[];
+  /** The server can send the team's handoff emails (Resend configured). */
+  teamEmailReady?: boolean;
 }
 
-export function IntegrationsTab({ workspaceId, initialIntegrations }: Props) {
+export function IntegrationsTab({
+  workspaceId,
+  role,
+  initialIntegrations,
+  teamEmailReady = false,
+}: Props) {
   const [integrations, setIntegrations] = useState<IntegrationData[]>(
     initialIntegrations as IntegrationData[],
   );
+  // Same split as the RLS policies: admins and managers read, admins write.
+  const canRead = role === "admin" || role === "manager";
+  const canEdit = role === "admin";
 
   const refresh = useCallback(async () => {
     try {
@@ -842,26 +1703,61 @@ export function IntegrationsTab({ workspaceId, initialIntegrations }: Props) {
   }, [workspaceId]);
 
   const ycloud = findIntegration(integrations, "ycloud");
+  const kapso = findIntegration(integrations, "kapso");
   const openrouter = findIntegration(integrations, "openrouter");
   const highlevel = findIntegration(integrations, "highlevel");
+  const hubspot = findIntegration(integrations, "hubspot");
+  const caldotcom = findIntegration(integrations, "caldotcom");
+
+  if (!canRead) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        Solo los administradores y managers del workspace pueden ver las
+        integraciones.
+      </p>
+    );
+  }
 
   return (
     <div className="space-y-6">
-      <YCloudSection
+      <WhatsAppSection
+        // Remount when the active provider changes so the form reloads it.
+        key={`${ycloud?.enabled ?? "-"}:${kapso?.enabled ?? "-"}`}
         workspaceId={workspaceId}
-        initial={ycloud}
+        ycloud={ycloud}
+        kapso={kapso}
+        canEdit={canEdit}
         onSaved={refresh}
+        teamEmailReady={teamEmailReady}
       />
       <Separator />
       <OpenRouterSection
         workspaceId={workspaceId}
         initial={openrouter}
+        canEdit={canEdit}
         onSaved={refresh}
       />
       <Separator />
       <HighLevelSection
         workspaceId={workspaceId}
         initial={highlevel}
+        canEdit={canEdit}
+        blockedBy={crmBlockedBy(integrations, "highlevel")}
+        onSaved={refresh}
+      />
+      <Separator />
+      <HubSpotSection
+        workspaceId={workspaceId}
+        initial={hubspot}
+        blockedBy={crmBlockedBy(integrations, "hubspot")}
+        canEdit={canEdit}
+        onSaved={refresh}
+      />
+      <Separator />
+      <CalDotComSection
+        workspaceId={workspaceId}
+        initial={caldotcom}
+        canEdit={canEdit}
         onSaved={refresh}
       />
     </div>
